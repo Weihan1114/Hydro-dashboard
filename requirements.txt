@@ -1,0 +1,8 @@
+﻿streamlit
+leafmap
+folium
+streamlit-folium
+pandas
+numpy
+plotly
+requests
