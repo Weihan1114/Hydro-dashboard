@@ -1,10 +1,12 @@
-import streamlit as st
+from io import StringIO
+import os
+
 import leafmap.foliumap as leafmap
-import pandas as pd
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import requests
-import os
+import streamlit as st
 
 # 1. Page Configuration
 st.set_page_config(
@@ -117,57 +119,75 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- Live Telemetry API (Fetch ALL Districts & Auto-Map) ---
+
+# --- Live Telemetry Scraper (Public InfoBanjir AJAX Endpoint) ---
 @st.cache_data(ttl=900)
-def fetch_all_jps_selangor():
+def fetch_all_jps_selangor(state_code="SEL"):
+    url = (
+        "https://publicinfobanjir.water.gov.my/aras-air/data-paras-air/"
+        f"aras-air-data/?state={state_code}&district=ALL&station=ALL"
+    )
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Referer": f"https://publicinfobanjir.water.gov.my/aras-air/data-paras-air/?state={state_code}",
+        "Accept-Language": "en-US,en;q=0.9,ms;q=0.8",
     }
-    all_dfs = []
-    for did in range(1, 10):
-        url = f"https://infobanjirjps.selangor.gov.my/JPSAPI/api/StationRiverLevels/GetWLAllStationData/{did}"
-        try:
-            r = requests.get(url, headers=headers, timeout=15)
-            r.raise_for_status()
-            data = r.json()
-            if isinstance(data, dict):
-                for key in ["data", "stations", "result", "items"]:
-                    if key in data and isinstance(data[key], list):
-                        data = data[key]
-                        break
-            if data:
-                all_dfs.append(pd.DataFrame(data))
-        except Exception:
-            continue
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        r.raise_for_status()
+        tables = pd.read_html(StringIO(r.text))
+    except Exception as e:
+        return pd.DataFrame(), f"Could not fetch data from Public InfoBanjir: {e}"
 
-    if not all_dfs:
-        return pd.DataFrame(), "Could not fetch data from JPSAPI."
+    if not tables:
+        return pd.DataFrame(), "No station table found in response."
 
-    df = pd.concat(all_dfs, ignore_index=True)
+    # Pick the largest table on the page (the main telemetry table)
+    df = max(tables, key=len).copy()
 
+    # Flatten MultiIndex headers (the portal uses merged "Tahap Nilai Ambang" headers)
+    if isinstance(df.columns, pd.MultiIndex):
+        new_cols = []
+        for col in df.columns:
+            joined = " ".join(
+                str(x).strip() for x in col if "unnamed" not in str(x).lower()
+            )
+            new_cols.append(joined)
+        df.columns = new_cols
+    else:
+        df.columns = [str(c).strip() for c in df.columns]
+
+    # Auto-map Malay/English headers to dashboard schema
     col_map = {}
     used_targets = set()
     for c in df.columns:
-        cl = str(c).lower()
+        cl = c.lower()
         target = None
-        if "stationid" in cl or cl == "id":
+        if "id stesen" in cl or "station id" in cl:
             target = "Station Id"
-        elif "stationname" in cl or cl == "name":
+        elif "nama stesen" in cl or "station name" in cl:
             target = "Station Name"
-        elif "district" in cl:
+        elif "daerah" in cl or "district" in cl:
             target = "District"
-        elif "lastupdate" in cl or "datetime" in cl or "timestamp" in cl:
+        elif "sub lembangan" in cl or "sub basin" in cl:
+            target = "Sub Basin"
+        elif "lembangan" in cl or "basin" in cl:
+            target = "Basin"
+        elif "kemaskini" in cl or "last update" in cl:
             target = "Last Updated"
-        elif "waterlevel" in cl or cl == "wl" or "level" in cl:
-            if not any(x in cl for x in ["normal", "alert", "warning", "danger"]):
-                target = "Water Level (m)"
+        elif "aras air" in cl or "water level" in cl:
+            target = "Water Level (m)"
         elif "normal" in cl:
             target = "Normal"
-        elif "alert" in cl:
+        elif "waspada" in cl or "alert" in cl:
             target = "Alert"
-        elif "warning" in cl:
+        elif "amaran" in cl or "warning" in cl:
             target = "Warning"
-        elif "danger" in cl:
+        elif "bahaya" in cl or "danger" in cl:
             target = "Danger"
 
         if target and target not in used_targets:
@@ -177,17 +197,27 @@ def fetch_all_jps_selangor():
     df = df.rename(columns=col_map)
     df = df.loc[:, ~df.columns.duplicated()]
 
-    if "Station Id" in df.columns:
-        df = df.drop_duplicates(subset=["Station Id"])
+    # Drop any repeated header or empty rows
+    if "Station Name" in df.columns:
+        df = df.dropna(subset=["Station Name"])
+        df = df[
+            ~df["Station Name"]
+            .astype(str)
+            .str.lower()
+            .str.contains("nama stesen|tiada data", na=False)
+        ]
 
+    # Clean numeric columns
     for col in ["Water Level (m)", "Normal", "Alert", "Warning", "Danger"]:
         if col in df.columns:
+            df[col] = df[col].astype(str).str.replace(r"[^\d.\-]", "", regex=True)
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
     if "Water Level (m)" in df.columns:
         df.loc[df["Water Level (m)"] <= -900, "Water Level (m)"] = pd.NA
 
-    return df, None
+    return df.reset_index(drop=True), None
+
 
 def get_status(row):
     wl = row.get("Water Level (m)")
@@ -205,6 +235,7 @@ def get_status(row):
     else:
         return "Normal"
 
+
 def highlight_status(val):
     colors = {
         "Normal": "background-color: rgba(56, 189, 248, 0.18); color: #7DD3FC; font-weight: 600;",
@@ -214,6 +245,7 @@ def highlight_status(val):
         "No Data": "background-color: rgba(156, 163, 175, 0.12); color: #9CA3AF;",
     }
     return colors.get(val, "")
+
 
 # 2. Sleek Top Navigation Bar
 st.markdown("""
@@ -231,7 +263,7 @@ st.markdown("""
 # 3. Sidebar Controls
 st.sidebar.markdown("### Filters & Controls")
 
-df_all, error_msg = fetch_all_jps_selangor()
+df_all, error_msg = fetch_all_jps_selangor("SEL")
 
 if not df_all.empty and "District" in df_all.columns:
     district_list = ["All Districts"] + sorted(df_all["District"].dropna().unique().tolist())
@@ -385,7 +417,7 @@ with tab_live:
                     paper_bgcolor="rgba(0,0,0,0)",
                     font=dict(color="#F3F4F6")
                 )
-                st.plotly_chart(fig_gauge, width="stretch")
+                st.plotly_chart(fig_gauge, use_container_width=True)
             else:
                 st.info("Select an active station with a valid water level reading.")
 
@@ -402,7 +434,7 @@ with tab_live:
         st.caption(f"Displaying **{len(df_filtered)}** of **{len(df_wl)}** stations matching active filters.")
         if not df_filtered.empty:
             styled_df = df_filtered.style.map(highlight_status, subset=["Status"])
-            st.dataframe(styled_df, width="stretch", hide_index=True)
+            st.dataframe(styled_df, use_container_width=True, hide_index=True)
 
 # --- TAB 2: Rating Curve Simulator ---
 with tab_rating:
@@ -451,7 +483,7 @@ with tab_rating:
                 xaxis=dict(gridcolor="#262636"),
                 yaxis=dict(gridcolor="#262636")
             )
-            st.plotly_chart(fig_rc, width="stretch")
+            st.plotly_chart(fig_rc, use_container_width=True)
 
 # --- TAB 3: FLEX-Topo Evaluation ---
 with tab_flex:
@@ -462,6 +494,6 @@ with tab_flex:
         uploaded_csv = st.file_uploader("Upload FLEX-Topo CSV Output", type=["csv"])
         if uploaded_csv is not None:
             df_eval = pd.read_csv(uploaded_csv)
-            st.dataframe(df_eval.head(20), width="stretch", hide_index=True)
+            st.dataframe(df_eval.head(20), use_container_width=True, hide_index=True)
         else:
             st.info("Upload a FLEX-Topo simulation CSV (e.g., Date, Q_obs, Q_sim) to plot hydrographs and compute metrics.")
